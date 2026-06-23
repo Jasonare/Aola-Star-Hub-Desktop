@@ -1,0 +1,12 @@
+{
+  "provider": "aliyun-oss",
+  "region": "oss-cn-beijing",
+  "endpoint": "https://oss-cn-beijing.aliyuncs.com",
+  "bucket": "",
+  "accessKeyId": "",
+  "accessKeySecret": "",
+  "publicBaseUrl": "",
+  "remotePrefix": "",
+  "cacheControl": "public, max-age=31536000, immutable",
+  "contentTypeOverrides": {}
+}

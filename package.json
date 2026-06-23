@@ -1,0 +1,99 @@
+{
+  "name": "Aola-Star-Hub",
+  "version": "0.6.0",
+  "private": true,
+  "description": "Aola Star Hub frontend with local save server and Electron shell.",
+  "main": "electron/main.js",
+  "dependencies": {
+    "extract-zip": "^2.0.1"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "server": "node server/index.js",
+    "electron": "electron .",
+    "desktop": "electron .",
+    "build:css": "tailwindcss -c tailwind.config.js -i tailwind.input.css -o vendor/tailwind.css --minify",
+    "generate:skill-effects": "node generate-skill-effects-hardcoded.js",
+    "upload:assets": "node scripts/upload-assets-to-object-storage.js",
+    "upload:resource": "node scripts/upload-resource-zip-to-oss.js",
+    "pack": "electron-builder --dir",
+    "dist": "node scripts/dist-ascii.js"
+  },
+    "build": {
+      "appId": "com.aolastar.hub",
+      "productName": "Aola Star Hub",
+      "directories": {
+        "output": "release"
+      },
+      "asar": true,
+      "extraResources": [
+        {
+          "from": "resource-bootstrap.config.json",
+          "to": "resource-bootstrap.config.json"
+        }
+      ],
+      "afterPack": "scripts/after-pack-win-icon.js",
+    "files": [
+      "aola-star.html",
+      "aola-star-app.js",
+      "aola-star-crash.js",
+      "aola-skill-effects-hardcoded.js",
+      "aola-dex-1-100.js",
+      "aola-species-data.js",
+      "aola-skill-data.js",
+      "pet-action-layout.json",
+      "aola_pet_skill_extract.json",
+      "aola_pet_skill_extract_skills.json",
+      "aola-evolution-chains.js",
+      "resource-bootstrap.config.json",
+      "ui/**/*",
+      "vendor/**/*",
+      "type/**/*",
+      "type-transparent/**/*",
+      "fight-ui/**/*",
+      "boss-level/**/*",
+      "地台boss/**/*",
+      "小图标/**/*",
+      "BGM/**/*",
+      "time-tunnel-environments/**/*",
+      "pet-action/*/*.svg",
+      "pet-img/**/*",
+      "pet-state/**/*",
+      "hub 守护者联盟勋章/**/*",
+      "skill-effect/*.gif",
+      "skill-effect-fullscreen/*.gif",
+      "electron/**/*",
+      "server/index.js",
+      "server/README.md",
+      "package.json",
+      "属性克制.jpg",
+      "build/Aola-Star-Hub-icon.ico"
+    ],
+    "win": {
+      "icon": "build/Aola-Star-Hub-icon.ico",
+      "signAndEditExecutable": false,
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Aola Star Hub",
+      "installerIcon": "build/Aola-Star-Hub-icon.ico",
+      "uninstallerIcon": "build/Aola-Star-Hub-icon.ico",
+      "installerHeaderIcon": "build/Aola-Star-Hub-icon.ico",
+      "artifactName": "${productName}-${version}-setup.exe"
+    },
+    "portable": {
+      "artifactName": "${productName}-debug-${version}-setup.exe"
+    }
+  },
+  "devDependencies": {
+    "electron": "^30.0.0",
+    "electron-builder": "^24.13.3",
+    "tailwindcss": "^3.4.17"
+  }
+}
