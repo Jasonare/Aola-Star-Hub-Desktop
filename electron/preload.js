@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld("aolaDesktop", {
   getResourceBootstrapStatus() {
     return ipcRenderer.invoke("aola:resource-bootstrap-status");
   },
+  chooseResourceDirectory() {
+    return ipcRenderer.invoke("aola:choose-resource-directory");
+  },
   autoSaveDone(windowId) {
     ipcRenderer.send(`aola:auto-save-done:${windowId}`);
   }

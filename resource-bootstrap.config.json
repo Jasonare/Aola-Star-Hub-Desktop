@@ -2,7 +2,12 @@
   "enabled": true,
   "desktopEnabled": true,
   "desktopAppUrl": "http://110.40.157.248/aola-star.html",
-  "resourceZipUrl": "https://oss-bucket-aola-hub.oss-cn-beijing.aliyuncs.com/aola/assets/resource.zip",
+  "desktopResourceDir": "",
+  "desktopResourceZipFile": "",
+  "resourceZipUrl": "https://aola-star-hub-1350639287.cos.ap-shanghai.myqcloud.com/resource.zip",
+  "resourceZipFallbackUrls": [
+    "http://110.40.157.248/resource.zip"
+  ],
   "zipRootHint": "resource.zip should contain ui/, pet-img/, BGM/ and other asset folders at the zip root.",
   "extractDir": ".",
   "readyFile": ".resource-ready.json"

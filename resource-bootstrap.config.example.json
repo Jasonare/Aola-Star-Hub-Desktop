@@ -2,7 +2,10 @@
   "enabled": true,
   "desktopEnabled": true,
   "desktopAppUrl": "http://127.0.0.1:3030/aola-star.html",
+  "desktopResourceDir": "",
+  "desktopResourceZipFile": "",
   "resourceZipUrl": "",
+  "resourceZipFallbackUrls": [],
   "zipRootHint": "resource.zip should contain ui/, pet-img/, BGM/ and other asset folders at the zip root.",
   "extractDir": ".",
   "readyFile": ".resource-ready.json"

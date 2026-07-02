@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, desktopCapturer } = require("electron");
+const { app, BrowserWindow, ipcMain, desktopCapturer, dialog, Menu } = require("electron");
 const fs = require("fs");
 const http = require("http");
 const https = require("https");
@@ -11,6 +11,9 @@ const yauzl = require("yauzl");
 let localServer = null;
 let localResourceServer = null;
 let localResourcePort = 0;
+let localResourceDir = "";
+let resourceBootstrapGeneration = 0;
+let currentDesktopTargetUrl = "";
 let isQuitting = false;
 let resourceBootstrapStatus = {
   ready: false,
@@ -91,6 +94,62 @@ const ensureDir = (dir) => {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 };
 
+const sameResolvedPath = (a, b) => path.resolve(a || "").toLowerCase() === path.resolve(b || "").toLowerCase();
+
+const isSubPath = (parent, child) => {
+  const relative = path.relative(path.resolve(parent || ""), path.resolve(child || ""));
+  return Boolean(relative) && !relative.startsWith("..") && !path.isAbsolute(relative);
+};
+
+const copyDirectoryContents = (from, to) => {
+  if (!fs.existsSync(from) || !fs.statSync(from).isDirectory()) return;
+  ensureDir(to);
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const source = path.join(from, entry.name);
+    const target = path.join(to, entry.name);
+    if (entry.isDirectory()) {
+      copyDirectoryContents(source, target);
+    } else if (entry.isFile()) {
+      ensureDir(path.dirname(target));
+      fs.copyFileSync(source, target);
+    }
+  }
+};
+
+const movePath = (from, to) => {
+  ensureDir(path.dirname(to));
+  try {
+    fs.renameSync(from, to);
+    return;
+  } catch (err) {
+    if (!err || err.code !== "EXDEV") throw err;
+  }
+  if (fs.statSync(from).isDirectory()) {
+    copyDirectoryContents(from, to);
+    fs.rmSync(from, { recursive: true, force: true });
+    return;
+  }
+  fs.copyFileSync(from, to);
+  fs.rmSync(from, { force: true });
+};
+
+const moveExtractedResourceEntries = (from, to) => {
+  if (!fs.existsSync(from) || !fs.statSync(from).isDirectory()) return;
+  const sourceRoot = path.resolve(from);
+  const targetRoot = path.resolve(to);
+  if (sameResolvedPath(sourceRoot, targetRoot) || isSubPath(sourceRoot, targetRoot)) return;
+  ensureDir(targetRoot);
+  for (const segment of STATIC_RESOURCE_SEGMENTS) {
+    const source = path.join(sourceRoot, segment);
+    if (!fs.existsSync(source)) continue;
+    movePath(source, path.join(targetRoot, segment));
+  }
+  const readyFile = path.join(sourceRoot, ".resource-ready.json");
+  if (fs.existsSync(readyFile)) {
+    movePath(readyFile, path.join(targetRoot, ".resource-ready.json"));
+  }
+};
+
 const logResourceRequest = (message) => {
   if (resourceLogCount >= RESOURCE_LOG_LIMIT) return;
   resourceLogCount += 1;
@@ -124,16 +183,118 @@ const defaultResourceZipUrl = (appUrl) => {
   }
 };
 
+const parseUrlList = (value) => {
+  if (Array.isArray(value)) return value.flatMap(parseUrlList);
+  return String(value || "")
+    .split(/[\r\n,;]+/g)
+    .map((item) => item.trim())
+    .filter(Boolean);
+};
+
+const uniqueUrlList = (items) => {
+  const seen = new Set();
+  const out = [];
+  parseUrlList(items).forEach((url) => {
+    if (seen.has(url)) return;
+    seen.add(url);
+    out.push(url);
+  });
+  return out;
+};
+
+const expandDesktopPath = (value) => String(value || "")
+  .replace(/^~(?=$|[\\/])/, app.getPath("home"))
+  .replace(/%([^%]+)%/g, (_match, name) => process.env[name] || process.env[String(name).toUpperCase()] || "")
+  .trim();
+
+const resolveDesktopPath = (value, fallback) => {
+  const expanded = expandDesktopPath(value);
+  return path.resolve(expanded || fallback);
+};
+
+const resolveOptionalDesktopPath = (value) => {
+  const expanded = expandDesktopPath(value);
+  return expanded ? path.resolve(expanded) : "";
+};
+
+const legacyDesktopResourceDir = () => path.join(app.getPath("userData"), "resources");
+const legacyDesktopResourceZipFile = () => path.join(app.getPath("userData"), "resource.zip");
+const desktopResourceStateFile = () => path.join(app.getPath("userData"), "resource-bootstrap-state.json");
+
+const uniquePathList = (items) => {
+  const seen = new Set();
+  const out = [];
+  items.forEach((item) => {
+    const resolved = resolveOptionalDesktopPath(item);
+    if (!resolved) return;
+    const key = resolved.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(resolved);
+  });
+  return out;
+};
+
+const readDesktopResourceState = () => readJsonFile(desktopResourceStateFile(), {});
+
+const writeDesktopResourceState = (config) => {
+  const state = readDesktopResourceState();
+  ensureDir(path.dirname(config.stateFile));
+  fs.writeFileSync(config.stateFile, JSON.stringify({
+    ...state,
+    resourceDir: config.resourceDir,
+    zipFile: config.zipFile,
+    updatedAt: new Date().toISOString()
+  }, null, 2), "utf8");
+};
+
+const writeSelectedDesktopResourceDir = (resourceDir) => {
+  const resolvedResourceDir = resolveDesktopPath(resourceDir, legacyDesktopResourceDir());
+  const stateFile = desktopResourceStateFile();
+  const state = readDesktopResourceState();
+  ensureDir(path.dirname(stateFile));
+  fs.writeFileSync(stateFile, JSON.stringify({
+    ...state,
+    selectedResourceDir: resolvedResourceDir,
+    selectedResourceZipFile: path.join(resolvedResourceDir, "resource.zip"),
+    resourceDirSelectionConfirmed: true,
+    updatedAt: new Date().toISOString()
+  }, null, 2), "utf8");
+  return resolvedResourceDir;
+};
+
 const desktopResourceConfig = (appUrl = "") => {
   const config = readResourceBootstrapConfig();
-  const resourceZipUrl = String(process.env.AOLA_RESOURCE_ZIP_URL || config.resourceZipUrl || defaultResourceZipUrl(appUrl)).trim();
-  const resourceDir = process.env.AOLA_DESKTOP_RESOURCE_DIR || path.join(app.getPath("userData"), "resources");
+  const state = readDesktopResourceState();
+  const remoteResourceZipUrl = defaultResourceZipUrl(appUrl);
+  const primaryResourceZipUrl = String(process.env.AOLA_RESOURCE_ZIP_URL || config.resourceZipUrl || "").trim();
+  const resourceZipUrls = uniqueUrlList([
+    primaryResourceZipUrl || remoteResourceZipUrl,
+    process.env.AOLA_RESOURCE_ZIP_FALLBACK_URLS,
+    config.resourceZipFallbackUrls,
+    remoteResourceZipUrl
+  ]);
+  const resourceZipUrl = resourceZipUrls[0] || "";
+  const confirmedSelectedResourceDir = state.resourceDirSelectionConfirmed ? state.selectedResourceDir : "";
+  const confirmedSelectedZipFile = state.resourceDirSelectionConfirmed ? state.selectedResourceZipFile : "";
+  const resourceDir = resolveDesktopPath(process.env.AOLA_DESKTOP_RESOURCE_DIR || confirmedSelectedResourceDir || config.desktopResourceDir || state.resourceDir, legacyDesktopResourceDir());
+  const zipFile = resolveDesktopPath(process.env.AOLA_DESKTOP_RESOURCE_ZIP_FILE || confirmedSelectedZipFile || config.desktopResourceZipFile || state.zipFile, legacyDesktopResourceZipFile());
+  const legacyResourceDir = legacyDesktopResourceDir();
+  const legacyZipFile = legacyDesktopResourceZipFile();
+  const hasSelectedResourceDir = Boolean(process.env.AOLA_DESKTOP_RESOURCE_DIR || confirmedSelectedResourceDir || config.desktopResourceDir);
   return {
-    enabled: String(process.env.AOLA_DESKTOP_RESOURCE_BOOTSTRAP || config.desktopEnabled || config.enabled || (resourceZipUrl ? "true" : "false")) !== "false",
+    enabled: String(process.env.AOLA_DESKTOP_RESOURCE_BOOTSTRAP || config.desktopEnabled || config.enabled || (resourceZipUrls.length ? "true" : "false")) !== "false",
     resourceZipUrl,
+    resourceZipUrls,
     resourceDir,
-    zipFile: path.join(app.getPath("userData"), "resource.zip"),
-    readyFile: path.join(resourceDir, ".resource-ready.json")
+    zipFile,
+    readyFile: path.join(resourceDir, ".resource-ready.json"),
+    stateFile: desktopResourceStateFile(),
+    hasSelectedResourceDir,
+    legacyResourceDir,
+    legacyZipFile,
+    previousResourceDirs: uniquePathList([state.resourceDir, state.selectedResourceDir, legacyResourceDir]),
+    previousZipFiles: uniquePathList([state.zipFile, state.selectedResourceZipFile, legacyZipFile])
   };
 };
 
@@ -143,6 +304,23 @@ const isDesktopResourceReady = (config) => {
   if (Number(ready.version) !== RESOURCE_READY_VERSION) return false;
   if (String(ready.resourceEntryCharset || "").toLowerCase() !== RESOURCE_ENTRY_CHARSET) return false;
   return REQUIRED_DESKTOP_RESOURCE_FILES.every((rel) => fs.existsSync(path.join(config.resourceDir, rel)));
+};
+
+const migrateExistingDesktopResources = (config) => {
+  for (const sourceDir of config.previousResourceDirs) {
+    if (sameResolvedPath(config.resourceDir, sourceDir)) continue;
+    if (isSubPath(sourceDir, config.resourceDir)) continue;
+    const sourceConfig = {
+      ...config,
+      resourceDir: sourceDir,
+      readyFile: path.join(sourceDir, ".resource-ready.json")
+    };
+    if (!isDesktopResourceReady(sourceConfig)) continue;
+    ensureDir(config.resourceDir);
+    moveExtractedResourceEntries(sourceDir, config.resourceDir);
+    if (isDesktopResourceReady(config)) return true;
+  }
+  return false;
 };
 
 const escapeHtml = (value) => String(value || "")
@@ -171,6 +349,11 @@ const desktopLoadingHtml = () => `<!DOCTYPE html>
       100% { transform: translateX(320%); }
     }
     .percent { margin-top: 10px; text-align: right; font-size: 12px; font-weight: 950; color: #a7f3d0; }
+    .actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; }
+    .path { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 11px/1.4 Consolas, monospace; color: rgba(207, 250, 254, .58); }
+    button { flex: 0 0 auto; border: 1px solid rgba(125, 211, 252, .34); border-radius: 8px; background: rgba(8, 47, 73, .78); color: #ecfeff; font: 800 12px/1 "Microsoft YaHei", system-ui, sans-serif; padding: 9px 12px; cursor: pointer; }
+    button:hover { border-color: rgba(163, 230, 53, .7); background: rgba(14, 116, 144, .72); }
+    button:disabled { cursor: wait; opacity: .58; }
     .error { margin-top: 12px; white-space: pre-wrap; font: 12px/1.5 Consolas, monospace; color: #fecaca; }
   </style>
 </head>
@@ -180,6 +363,10 @@ const desktopLoadingHtml = () => `<!DOCTYPE html>
     <div id="text" class="text">正在准备本机资源...</div>
     <div class="track"><div id="bar" class="bar"></div></div>
     <div id="percent" class="percent">0%</div>
+    <div class="actions">
+      <div id="resourcePath" class="path"></div>
+      <button id="chooseDir" type="button">Choose folder</button>
+    </div>
     <div id="error" class="error"></div>
   </div>
   <script>
@@ -187,6 +374,8 @@ const desktopLoadingHtml = () => `<!DOCTYPE html>
     const bar = document.getElementById("bar");
     const percent = document.getElementById("percent");
     const error = document.getElementById("error");
+    const resourcePath = document.getElementById("resourcePath");
+    const chooseDir = document.getElementById("chooseDir");
     const formatBytes = (bytes) => {
       const value = Math.max(0, Number(bytes) || 0);
       if (value >= 1024 * 1024 * 1024) return (value / 1024 / 1024 / 1024).toFixed(2) + " GB";
@@ -200,6 +389,10 @@ const desktopLoadingHtml = () => `<!DOCTYPE html>
       const totalBytes = Math.max(0, Number(status && status.totalBytes) || 0);
       const hasKnownTotal = totalBytes > 0;
       text.textContent = status && status.message ? status.message : "正在准备本机资源...";
+      if (status && status.resourceDir) {
+        resourcePath.textContent = status.resourceDir;
+        resourcePath.title = status.resourceDir;
+      }
       bar.classList.toggle("indeterminate", !hasKnownTotal && downloadedBytes > 0 && pct < 88);
       bar.style.width = hasKnownTotal || pct >= 88 ? pct + "%" : "";
       percent.textContent = hasKnownTotal
@@ -207,6 +400,21 @@ const desktopLoadingHtml = () => `<!DOCTYPE html>
         : (downloadedBytes > 0 ? "已下载 " + formatBytes(downloadedBytes) : pct + "%");
       if (status && status.error) error.textContent = status.error;
     };
+    chooseDir.addEventListener("click", async () => {
+      chooseDir.disabled = true;
+      try {
+        const result = await window.aolaDesktop.chooseResourceDirectory();
+        if (result && !result.canceled && result.resourceDir) {
+          resourcePath.textContent = result.resourceDir;
+          resourcePath.title = result.resourceDir;
+          text.textContent = "Resource folder selected. Preparing resources...";
+        }
+      } catch (err) {
+        error.textContent = err && err.message ? err.message : String(err || "Failed to choose folder.");
+      } finally {
+        chooseDir.disabled = false;
+      }
+    });
     window.aolaDesktop.onResourceBootstrapProgress(renderProgress);
     window.aolaDesktop.getResourceBootstrapStatus().then(renderProgress).catch(() => {});
   </script>
@@ -281,7 +489,13 @@ const resolveLocalResourceFile = (resourceDir, requestUrl) => {
 };
 
 const startLocalResourceServer = async (resourceDir) => {
-  if (localResourceServer && localResourcePort) return localResourcePort;
+  if (localResourceServer && localResourcePort && sameResolvedPath(localResourceDir, resourceDir)) return localResourcePort;
+  if (localResourceServer) {
+    await new Promise((resolve) => localResourceServer.close(resolve));
+    localResourceServer = null;
+    localResourcePort = 0;
+    localResourceDir = "";
+  }
   const preferredPort = Number(process.env.AOLA_DESKTOP_RESOURCE_PORT) || 3040;
   const port = await findAvailableBackendPort(preferredPort);
   localResourceServer = http.createServer((req, res) => {
@@ -304,6 +518,7 @@ const startLocalResourceServer = async (resourceDir) => {
     localResourceServer.listen(port, "127.0.0.1", resolve);
   });
   localResourcePort = port;
+  localResourceDir = path.resolve(resourceDir);
   console.log(`[resource:server] local resource server running at http://127.0.0.1:${port}/resource/`);
   return port;
 };
@@ -449,7 +664,29 @@ const downloadFile = (url, outFile, onProgress, redirectCount = 0) => new Promis
   req.on("error", reject);
 });
 
-const ensureDesktopResources = async (win, appUrl = "") => {
+const downloadFirstAvailableFile = async (urls, outFile, onProgress = null, onAttempt = null) => {
+  const candidates = uniqueUrlList(urls);
+  const errors = [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    const url = candidates[index];
+    try {
+      if (typeof onAttempt === "function") onAttempt(url, index, candidates.length);
+      const result = await downloadFile(url, outFile, onProgress);
+      return { ...result, resourceZipUrl: url };
+    } catch (err) {
+      try {
+        fs.rmSync(`${outFile}.download`, { force: true });
+      } catch {
+      }
+      const message = err && err.message ? err.message : String(err || "Unknown error");
+      errors.push(`${url}: ${message}`);
+      console.warn(`[resource-bootstrap:download-failed] ${url} ${message}`);
+    }
+  }
+  throw new Error(`resource.zip download failed for all configured URLs:\n${errors.join("\n")}`);
+};
+
+const ensureDesktopResourcesLegacy = async (win, appUrl = "") => {
   const config = desktopResourceConfig(appUrl);
   if (!config.enabled) {
     emitResourceProgress(win, { ready: true, percent: 100, downloadedBytes: 0, totalBytes: 0, message: "资源引导未启用。" });
@@ -460,12 +697,12 @@ const ensureDesktopResources = async (win, appUrl = "") => {
     emitResourceProgress(win, { ready: true, percent: 100, downloadedBytes: 0, totalBytes: 0, message: "本机资源已准备完成。" });
     return config;
   }
-  if (!config.resourceZipUrl) {
+  if (!config.resourceZipUrls.length) {
     throw new Error("请在 resource-bootstrap.config.json 中配置 resourceZipUrl。");
   }
   ensureDir(config.resourceDir);
   emitResourceProgress(win, { ready: false, percent: 1, downloadedBytes: 0, totalBytes: 0, message: "正在下载资源包..." });
-  await downloadFile(config.resourceZipUrl, config.zipFile, (downloaded, total) => {
+  const downloadResult = await downloadFirstAvailableFile(config.resourceZipUrls, config.zipFile, (downloaded, total) => {
     const percent = total > 0 ? Math.max(1, Math.min(82, Math.floor((downloaded / total) * 82))) : 8;
     emitResourceProgress(win, {
       ready: false,
@@ -475,6 +712,14 @@ const ensureDesktopResources = async (win, appUrl = "") => {
       message: total > 0
         ? `正在下载资源包 ${Math.floor(downloaded / 1024 / 1024)}MB / ${Math.floor(total / 1024 / 1024)}MB`
         : `正在下载资源包，已下载 ${Math.floor(downloaded / 1024 / 1024)}MB`
+    });
+  }, (_url, index, total) => {
+    emitResourceProgress(win, {
+      ready: false,
+      percent: 1,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      message: total > 1 ? `正在下载资源包（线路 ${index + 1}/${total}）...` : "正在下载资源包..."
     });
   });
   emitResourceProgress(win, { ready: false, percent: 88, message: "正在解压资源包..." });
@@ -491,7 +736,8 @@ const ensureDesktopResources = async (win, appUrl = "") => {
   fs.writeFileSync(config.readyFile, JSON.stringify({
     ok: true,
     version: RESOURCE_READY_VERSION,
-    resourceZipUrl: config.resourceZipUrl,
+    resourceZipUrl: downloadResult.resourceZipUrl,
+    resourceZipFallbackUrls: config.resourceZipUrls.slice(1),
     resourceEntryCharset: RESOURCE_ENTRY_CHARSET,
     resourceDir: config.resourceDir,
     extractedCount: extractResult.extractedCount,
@@ -501,6 +747,173 @@ const ensureDesktopResources = async (win, appUrl = "") => {
   emitResourceProgress(win, { ready: true, percent: 100, message: "本机资源已准备完成。" });
   return config;
 };
+
+const ensureDesktopResources = async (win, appUrl = "") => {
+  const generation = resourceBootstrapGeneration;
+  const config = desktopResourceConfig(appUrl);
+  const assertCurrentGeneration = () => {
+    if (generation !== resourceBootstrapGeneration) {
+      throw new Error("Resource directory changed. Restarting resource preparation.");
+    }
+  };
+  if (!config.enabled) {
+    emitResourceProgress(win, { ready: true, percent: 100, downloadedBytes: 0, totalBytes: 0, resourceDir: config.resourceDir, message: "Resource bootstrap disabled." });
+    return config;
+  }
+  process.env.AOLA_STATIC_RESOURCE_DIR = config.resourceDir;
+  emitResourceProgress(win, { resourceDir: config.resourceDir });
+  if (isDesktopResourceReady(config)) {
+    writeDesktopResourceState(config);
+    emitResourceProgress(win, { ready: true, percent: 100, downloadedBytes: 0, totalBytes: 0, resourceDir: config.resourceDir, message: "Local resources are ready." });
+    return config;
+  }
+  if (config.previousResourceDirs.some((sourceDir) => !sameResolvedPath(config.resourceDir, sourceDir))) {
+    emitResourceProgress(win, { ready: false, percent: 1, downloadedBytes: 0, totalBytes: 0, resourceDir: config.resourceDir, message: "Migrating local resources..." });
+    if (migrateExistingDesktopResources(config)) {
+      assertCurrentGeneration();
+      writeDesktopResourceState(config);
+      emitResourceProgress(win, { ready: true, percent: 100, downloadedBytes: 0, totalBytes: 0, resourceDir: config.resourceDir, message: "Local resources migrated." });
+      return config;
+    }
+  }
+  if (!config.resourceZipUrls.length) {
+    throw new Error("Please configure resourceZipUrl in resource-bootstrap.config.json.");
+  }
+  ensureDir(config.resourceDir);
+  assertCurrentGeneration();
+  let downloadResult = { resourceZipUrl: "" };
+  if (!fs.existsSync(config.zipFile)) {
+    const reusableZipFile = config.previousZipFiles.find((zipFile) => !sameResolvedPath(config.zipFile, zipFile) && fs.existsSync(zipFile));
+    if (reusableZipFile) {
+      ensureDir(path.dirname(config.zipFile));
+      fs.copyFileSync(reusableZipFile, config.zipFile);
+      downloadResult = { resourceZipUrl: "local-existing-resource.zip" };
+    }
+  }
+  if (!fs.existsSync(config.zipFile)) {
+    emitResourceProgress(win, { ready: false, percent: 1, downloadedBytes: 0, totalBytes: 0, resourceDir: config.resourceDir, message: "Downloading resource package..." });
+    downloadResult = await downloadFirstAvailableFile(config.resourceZipUrls, config.zipFile, (downloaded, total) => {
+      const percent = total > 0 ? Math.max(1, Math.min(82, Math.floor((downloaded / total) * 82))) : 8;
+      emitResourceProgress(win, {
+        ready: false,
+        percent,
+        downloadedBytes: downloaded,
+        totalBytes: total,
+        resourceDir: config.resourceDir,
+        message: total > 0
+          ? `Downloading resource package ${Math.floor(downloaded / 1024 / 1024)}MB / ${Math.floor(total / 1024 / 1024)}MB`
+          : `Downloading resource package, downloaded ${Math.floor(downloaded / 1024 / 1024)}MB`
+      });
+    }, (_url, index, total) => {
+      emitResourceProgress(win, {
+        ready: false,
+        percent: 1,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        resourceDir: config.resourceDir,
+        message: total > 1 ? `Downloading resource package (source ${index + 1}/${total})...` : "Downloading resource package..."
+      });
+    });
+    assertCurrentGeneration();
+  }
+  emitResourceProgress(win, { ready: false, percent: 88, resourceDir: config.resourceDir, message: "Extracting resource package..." });
+  const extractResult = await extractDesktopResources(config.zipFile, config.resourceDir, ({ extractedCount }) => {
+    emitResourceProgress(win, {
+      ready: false,
+      percent: 88,
+      resourceDir: config.resourceDir,
+      message: `Extracting resource package, ${extractedCount} files extracted`
+    });
+  });
+  assertCurrentGeneration();
+  if (!extractResult.extractedCount) {
+    throw new Error("No usable static resource directory was found in resource.zip.");
+  }
+  fs.writeFileSync(config.readyFile, JSON.stringify({
+    ok: true,
+    version: RESOURCE_READY_VERSION,
+    resourceZipUrl: downloadResult.resourceZipUrl,
+    resourceZipFallbackUrls: config.resourceZipUrls.slice(1),
+    resourceEntryCharset: RESOURCE_ENTRY_CHARSET,
+    resourceDir: config.resourceDir,
+    zipFile: config.zipFile,
+    extractedCount: extractResult.extractedCount,
+    skippedCount: extractResult.skippedCount,
+    finishedAt: new Date().toISOString()
+  }, null, 2), "utf8");
+  writeDesktopResourceState(config);
+  emitResourceProgress(win, { ready: true, percent: 100, resourceDir: config.resourceDir, message: "Local resources are ready." });
+  return config;
+};
+
+const chooseDesktopResourceDirectory = async (ownerWindow = null, appUrl = "", options = {}) => {
+  const currentConfig = desktopResourceConfig(appUrl);
+  const result = await dialog.showOpenDialog(ownerWindow || undefined, {
+    title: "Choose resource folder",
+    defaultPath: currentConfig.resourceDir,
+    properties: ["openDirectory", "createDirectory"]
+  });
+  if (result.canceled || !result.filePaths || !result.filePaths[0]) {
+    return { canceled: true, resourceDir: currentConfig.resourceDir };
+  }
+  const resourceDir = writeSelectedDesktopResourceDir(result.filePaths[0]);
+  resourceBootstrapGeneration += 1;
+  emitResourceProgress(ownerWindow, {
+    ready: false,
+    percent: 1,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    resourceDir,
+    error: "",
+    message: "Resource folder selected. Preparing resources..."
+  });
+  if (options.prepare === false) {
+    return { canceled: false, resourceDir };
+  }
+  const config = await ensureDesktopResources(ownerWindow, appUrl);
+  return { canceled: false, resourceDir: config.resourceDir, zipFile: config.zipFile };
+};
+
+const confirmDesktopResourceMigration = async (ownerWindow = null, config) => {
+  const result = await dialog.showMessageBox(ownerWindow || undefined, {
+    type: "question",
+    buttons: ["No", "Yes"],
+    defaultId: 0,
+    cancelId: 0,
+    title: "Migrate resources?",
+    message: "Local resources are ready. Do you want to migrate them to another folder?",
+    detail: config && config.resourceDir ? `Current folder:\n${config.resourceDir}` : ""
+  });
+  return result.response === 1;
+};
+
+const ensureDesktopResourceDirectorySelected = async (ownerWindow = null, appUrl = "") => {
+  const config = desktopResourceConfig(appUrl);
+  if (!config.enabled) return config;
+  if (isDesktopResourceReady(config)) {
+    const shouldMigrate = await confirmDesktopResourceMigration(ownerWindow, config);
+    if (!shouldMigrate) return config;
+    const choice = await chooseDesktopResourceDirectory(ownerWindow, appUrl, { prepare: false });
+    if (choice.canceled) return config;
+    return desktopResourceConfig(appUrl);
+  }
+  if (config.hasSelectedResourceDir) return config;
+  emitResourceProgress(ownerWindow, {
+    ready: false,
+    percent: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    resourceDir: config.resourceDir,
+    message: "Choose a resource folder before downloading."
+  });
+  const choice = await chooseDesktopResourceDirectory(ownerWindow, appUrl, { prepare: false });
+  if (choice.canceled) {
+    throw new Error("Resource folder selection is required before downloading resources.");
+  }
+  return desktopResourceConfig(appUrl);
+};
+
+const isResourceRestartError = (err) => String(err && err.message ? err.message : err || "").includes("Resource directory changed.");
 
 const normalizePort = (value) => {
   const port = Number(value) || DEFAULT_BACKEND_PORT;
@@ -595,7 +1008,54 @@ const closeLoadingWindow = (loadingWin) => {
   loadingWin.destroy();
 };
 
+const prepareSelectedDesktopResourcesForWindow = async (win, targetUrl) => {
+  const progressWin = createLoadingWindow();
+  try {
+    const choice = await chooseDesktopResourceDirectory(progressWin, targetUrl);
+    if (choice.canceled) {
+      closeLoadingWindow(progressWin);
+      return choice;
+    }
+    const config = desktopResourceConfig(targetUrl);
+    await startLocalResourceServer(config.resourceDir);
+    installLocalResourceInterceptor(win, config.resourceDir);
+    await clearResourceRequestCache(win);
+    if (win && !win.isDestroyed()) {
+      await win.loadURL(targetUrl);
+    }
+    closeLoadingWindow(progressWin);
+    return { canceled: false, resourceDir: config.resourceDir, zipFile: config.zipFile };
+  } catch (err) {
+    console.error("[resource-bootstrap:choose-failed]", err);
+    emitResourceProgress(progressWin, {
+      ready: false,
+      error: err && err.message ? err.message : String(err || "Unknown error"),
+      percent: 0,
+      message: "Resource preparation failed."
+    });
+    throw err;
+  }
+};
+
+const installAppMenu = (win, targetUrl) => {
+  const template = [
+    {
+      label: "Resources",
+      submenu: [
+        {
+          label: "Choose Resource Directory...",
+          click: () => {
+            prepareSelectedDesktopResourcesForWindow(win, targetUrl).catch(() => {});
+          }
+        }
+      ]
+    }
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+};
+
 const createWindow = (targetUrl) => {
+  currentDesktopTargetUrl = targetUrl;
   const loadingWin = createLoadingWindow();
   const win = new BrowserWindow({
     width: 1280,
@@ -643,11 +1103,12 @@ const createWindow = (targetUrl) => {
   win.on("unresponsive", () => {
     console.error("[window:unresponsive]");
   });
-  const resourceConfig = desktopResourceConfig(targetUrl);
+  installAppMenu(win, targetUrl);
   let mainWindowShown = false;
   let targetPageLoaded = false;
+  let resourcesReady = false;
   const showMainWindow = () => {
-    if (mainWindowShown || !targetPageLoaded || win.isDestroyed()) return;
+    if (mainWindowShown || !resourcesReady || !targetPageLoaded || win.isDestroyed()) return;
     mainWindowShown = true;
     win.show();
     closeLoadingWindow(loadingWin);
@@ -659,15 +1120,40 @@ const createWindow = (targetUrl) => {
     targetPageLoaded = true;
     setTimeout(showMainWindow, 250);
   });
-  ensureDesktopResources(loadingWin, targetUrl).then(() => {
-    return startLocalResourceServer(resourceConfig.resourceDir);
-  }).then(() => {
+  ensureDesktopResourceDirectorySelected(loadingWin, targetUrl).then(() => {
+    return ensureDesktopResources(loadingWin, targetUrl);
+  }).then((resourceConfig) => {
+    return startLocalResourceServer(resourceConfig.resourceDir).then(() => resourceConfig);
+  }).then((resourceConfig) => {
     installLocalResourceInterceptor(win, resourceConfig.resourceDir);
   }).then(() => {
+    resourcesReady = true;
     if (win.isDestroyed()) return null;
     return win.loadURL(targetUrl);
   }).then(() => {
   }).catch((err) => {
+    if (isResourceRestartError(err)) {
+      ensureDesktopResourceDirectorySelected(loadingWin, targetUrl).then(() => {
+        return ensureDesktopResources(loadingWin, targetUrl);
+      }).then((resourceConfig) => {
+        return startLocalResourceServer(resourceConfig.resourceDir).then(() => resourceConfig);
+      }).then((resourceConfig) => {
+        installLocalResourceInterceptor(win, resourceConfig.resourceDir);
+      }).then(() => {
+        resourcesReady = true;
+        if (win.isDestroyed()) return null;
+        return win.loadURL(targetUrl);
+      }).catch((restartErr) => {
+        console.error("[resource-bootstrap:failed]", restartErr);
+        emitResourceProgress(loadingWin && !loadingWin.isDestroyed() ? loadingWin : win, {
+          ready: false,
+          error: restartErr && restartErr.message ? restartErr.message : String(restartErr || "Unknown error"),
+          percent: 0,
+          message: "Resource preparation failed."
+        });
+      });
+      return;
+    }
     console.error("[resource-bootstrap:failed]", err);
     emitResourceProgress(loadingWin && !loadingWin.isDestroyed() ? loadingWin : win, {
       ready: false,
@@ -681,6 +1167,10 @@ const createWindow = (targetUrl) => {
 app.whenReady().then(async () => {
   try {
     ipcMain.handle("aola:resource-bootstrap-status", () => resourceBootstrapStatus);
+    ipcMain.handle("aola:choose-resource-directory", async (event) => {
+      const ownerWindow = BrowserWindow.fromWebContents(event.sender);
+      return chooseDesktopResourceDirectory(ownerWindow, currentDesktopTargetUrl || desktopAppUrl());
+    });
     const remoteAppUrl = desktopAppUrl();
     const proxiedRemoteAppUrl = shouldUseRemoteDesktopPage() && remoteAppUrl ? remoteAppUrl : "";
     const backendPort = await startLocalBackend(proxiedRemoteAppUrl);

@@ -64,6 +64,25 @@ const writeJsonFile = (file, data) => {
 
 const toPosixPath = (value) => String(value || "").replace(/\\/g, "/");
 
+const parseUrlList = (value) => {
+  if (Array.isArray(value)) return value.flatMap(parseUrlList);
+  return String(value || "")
+    .split(/[\r\n,;]+/g)
+    .map((item) => item.trim())
+    .filter(Boolean);
+};
+
+const uniqueUrlList = (items) => {
+  const seen = new Set();
+  const out = [];
+  parseUrlList(items).forEach((url) => {
+    if (seen.has(url)) return;
+    seen.add(url);
+    out.push(url);
+  });
+  return out;
+};
+
 const safeJoinRoot = (value, fallback) => {
   const target = path.resolve(ROOT_DIR, value || fallback);
   if (target !== ROOT_DIR && !target.startsWith(`${ROOT_DIR}${path.sep}`)) {
@@ -75,13 +94,19 @@ const safeJoinRoot = (value, fallback) => {
 const readResourceBootstrapConfig = () => {
   const fileConfig = readJsonFile(RESOURCE_BOOTSTRAP_CONFIG_FILE, {});
   const resourceZipUrl = String(process.env.AOLA_RESOURCE_ZIP_URL || fileConfig.resourceZipUrl || "").trim();
-  const enabled = String(process.env.AOLA_RESOURCE_BOOTSTRAP || fileConfig.enabled || (resourceZipUrl ? "true" : "false")) !== "false";
+  const resourceZipUrls = uniqueUrlList([
+    resourceZipUrl,
+    process.env.AOLA_RESOURCE_ZIP_FALLBACK_URLS,
+    fileConfig.resourceZipFallbackUrls
+  ]);
+  const enabled = String(process.env.AOLA_RESOURCE_BOOTSTRAP || fileConfig.enabled || (resourceZipUrls.length ? "true" : "false")) !== "false";
   const extractDir = safeJoinRoot(process.env.AOLA_RESOURCE_EXTRACT_DIR || fileConfig.extractDir, ".");
   const readyFile = safeJoinRoot(process.env.AOLA_RESOURCE_READY_FILE || fileConfig.readyFile, ".resource-ready.json");
   const zipFile = path.resolve(DATA_DIR, process.env.AOLA_RESOURCE_ZIP_FILE || fileConfig.zipFile || "resource.zip");
   return {
     enabled,
     resourceZipUrl,
+    resourceZipUrls,
     extractDir,
     readyFile,
     zipFile
@@ -181,10 +206,32 @@ const downloadFile = (url, outFile, onProgress, redirectCount = 0) => new Promis
   req.on("error", reject);
 });
 
+const downloadFirstAvailableFile = async (urls, outFile, onProgress = null, onAttempt = null) => {
+  const candidates = uniqueUrlList(urls);
+  const errors = [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    const url = candidates[index];
+    try {
+      if (typeof onAttempt === "function") onAttempt(url, index, candidates.length);
+      const result = await downloadFile(url, outFile, onProgress);
+      return { ...result, resourceZipUrl: url };
+    } catch (err) {
+      try {
+        fs.rmSync(`${outFile}.download`, { force: true });
+      } catch {
+      }
+      const message = err && err.message ? err.message : String(err || "Unknown error");
+      errors.push(`${url}: ${message}`);
+      console.warn(`[resource-bootstrap:download-failed] ${url} ${message}`);
+    }
+  }
+  throw new Error(`resource.zip download failed for all configured URLs:\n${errors.join("\n")}`);
+};
+
 const ensureResourceBootstrapStarted = async () => {
   const config = readResourceBootstrapConfig();
   if (!config.enabled || isResourceBootstrapReady(config)) return getResourceBootstrapStatus();
-  if (!config.resourceZipUrl) throw new Error("resourceZipUrl is required in resource-bootstrap.config.json or AOLA_RESOURCE_ZIP_URL.");
+  if (!config.resourceZipUrls.length) throw new Error("resourceZipUrl is required in resource-bootstrap.config.json or AOLA_RESOURCE_ZIP_URL.");
   if (resourceBootstrapState.running) return getResourceBootstrapStatus();
 
   resourceBootstrapState.running = true;
@@ -201,7 +248,7 @@ const ensureResourceBootstrapStarted = async () => {
 
   (async () => {
     try {
-      const result = await downloadFile(config.resourceZipUrl, config.zipFile, (downloaded, total) => {
+      const result = await downloadFirstAvailableFile(config.resourceZipUrls, config.zipFile, (downloaded, total) => {
         const percent = total > 0 ? Math.max(1, Math.min(82, Math.floor((downloaded / total) * 82))) : 8;
         updateResourceBootstrapState({
           phase: "downloading",
@@ -209,6 +256,14 @@ const ensureResourceBootstrapStarted = async () => {
           downloadedBytes: downloaded,
           totalBytes: total,
           message: total > 0 ? `正在下载资源包 ${Math.floor(downloaded / 1024 / 1024)}MB / ${Math.floor(total / 1024 / 1024)}MB` : "正在下载资源包..."
+        });
+      }, (_url, index, total) => {
+        updateResourceBootstrapState({
+          phase: "downloading",
+          percent: 1,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          message: total > 1 ? `正在下载资源包（线路 ${index + 1}/${total}）...` : "正在下载资源包..."
         });
       });
       updateResourceBootstrapState({
@@ -222,7 +277,8 @@ const ensureResourceBootstrapStarted = async () => {
       await extract(config.zipFile, { dir: config.extractDir });
       writeJsonFile(config.readyFile, {
         ok: true,
-        resourceZipUrl: config.resourceZipUrl,
+        resourceZipUrl: result.resourceZipUrl,
+        resourceZipFallbackUrls: config.resourceZipUrls.slice(1),
         zipFile: toPosixPath(path.relative(ROOT_DIR, config.zipFile)),
         extractDir: toPosixPath(path.relative(ROOT_DIR, config.extractDir)) || ".",
         finishedAt: new Date().toISOString()

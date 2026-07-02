@@ -1,6 +1,6 @@
 {
   "name": "Aola-Star-Hub",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "description": "Aola Star Hub frontend with local save server and Electron shell.",
   "main": "electron/main.js",
